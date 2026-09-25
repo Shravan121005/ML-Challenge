@@ -1,0 +1,9 @@
+pandas==3.0.5
+numpy==2.5.1
+scipy==1.18.1
+pyarrow==24.0.0
+joblib==1.6.0
+xgboost==3.4.1
+rapidfuzz==3.14.6
+# optional, only for: python src/predict.py --gpu-block
+# cupy-cuda13x[ctk]==14.2.0
