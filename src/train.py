@@ -1,12 +1,15 @@
-"""Train the pair classifier and tune the assignment threshold.
+"""Train the two-stage matcher with S1-grouped 5-fold cross-fitting.
 
-Validation protocol (no leakage): Source-1 entities are split 80/20. Training
-rows only involve train-fold S1 entities (as candidate AND as true match).
-The model then scores *every* train query exactly like the test run, each
-query is assigned to its best S1 (if prob >= t), and macro F0.5 is computed
-over the held-out 20% S1 entities. The final model is refit on all folds.
+  1. blocking on train (unless --skip-block)
+  2. dump stage-1 training rows (sampled queries) tagged with S1 folds
+  3. stage-1: one XGBoost per fold, trained without that fold's S1 entities
+     (neither as candidate nor as the query's true match)
+  4. score every train pair out-of-fold (its S1's fold model) -> p1
+  5. stage-2 collective model, 5-fold again -> out-of-fold p2, threshold tuning
+The printed F0.5 is out-of-fold over all 2.2M train Source-1 entities.
 
-Usage:  python src/train.py [--skip-block]
+Usage:  python src/train.py [--skip-block] [--skip-stage1] [--skip-ce] [--retrain-ce]
+        (environment: ER_CE=0 disables the cross-encoder, ER_CONTEXT=0 the context features)
 """
 import json
 import os
@@ -19,97 +22,102 @@ import pandas as pd
 import xgboost as xgb
 from joblib import Parallel, delayed
 
+import cross_encoder
+import features
 import pipeline
-from config import MODELS, N_JOBS, WORK
-from evaluation import macro_f05
+import stage2
+from config import MODELS, N_JOBS, WORK, xgb_train
 
-TRAIN_PARTS_PER_SOURCE = 4
-QUERY_FRAC = 0.4
-VAL_FRAC = 0.2
+N_FOLDS = stage2.N_FOLDS
+TRAIN_PARTS_PER_SOURCE = 7
+QUERY_FRAC = 0.3
 PARAMS = dict(objective="binary:logistic", eval_metric="logloss", tree_method="hist",
-              device="cuda" if xgb.build_info().get("USE_CUDA") else "cpu",
-              max_depth=8, eta=0.08, subsample=0.8, colsample_bytree=0.8,
+              device=os.environ.get("ER_XGB_DEVICE") or ("cuda" if xgb.build_info().get("USE_CUDA") else "cpu"),
+              max_depth=8, eta=0.1, subsample=0.8, colsample_bytree=0.8,
               min_child_weight=5, nthread=N_JOBS, seed=42)
-MAX_ROUNDS = 800
+MAX_ROUNDS = 1500
 
 
-def dump(val_mask):
+def stage1_paths():
+    return [os.path.join(MODELS, f"stage1_f{f}.json") for f in range(N_FOLDS)]
+
+
+def dump(s1_fold):
+    features.ensure_name_dups("train")
     parts = [(p, s) for s in (2, 3)
              for p in [q for q, qs in pipeline.query_parts("train") if qs == s][:TRAIN_PARTS_PER_SOURCE]]
-    dfs = Parallel(n_jobs=N_JOBS)(delayed(pipeline.dump_part)("train", p, s, QUERY_FRAC, val_mask, i)
+    dfs = Parallel(n_jobs=N_JOBS)(delayed(pipeline.dump_part)("train", p, s, QUERY_FRAC, s1_fold, i)
                                   for i, (p, s) in enumerate(parts))
     df = pd.concat([d for d in dfs if d is not None], ignore_index=True)
-    print(f"[train] rows {len(df):,}, positives {int(df.label.sum()):,}", flush=True)
+    print(f"[train] stage-1 rows {len(df):,}, positives {int(df.label.sum()):,}, "
+          f"features {df.shape[1] - 3}", flush=True)
     return df
 
 
-def fit(df, rounds=None):
-    X, y = df.drop(columns=["label"]), df["label"].to_numpy()
-    if rounds is None:
-        rng = np.random.default_rng(0)
-        tr = rng.random(len(df)) < 0.9
-        dtr = xgb.QuantileDMatrix(X[tr], y[tr])
-        dva = xgb.DMatrix(X[~tr], y[~tr])
-        bst = xgb.train(PARAMS, dtr, MAX_ROUNDS, evals=[(dva, "val")],
-                        early_stopping_rounds=40, verbose_eval=100)
-        return bst, bst.best_iteration + 1
-    return xgb.train(PARAMS, xgb.QuantileDMatrix(X, y), rounds), rounds
+def train_stage1(df):
+    feats = [c for c in df.columns if c not in ("label", "fold", "qfold")]
+    y, fold, qfold = df["label"].to_numpy(), df["fold"].to_numpy(), df["qfold"].to_numpy()
+    X = df[feats]
+    rounds = None
+    for f in range(N_FOLDS):
+        tr = (fold != f) & (qfold != f)
+        if rounds is None:                              # early stopping on fold 0's held-out rows
+            dva = xgb.DMatrix(X[fold == f], y[fold == f])
+            bst = xgb_train(PARAMS, lambda: xgb.QuantileDMatrix(X[tr], y[tr]), MAX_ROUNDS,
+                            evals=[(dva, "oof")], early_stopping_rounds=50, verbose_eval=200)
+            rounds = bst.best_iteration + 1
+            bst = bst[:rounds]
+        else:
+            bst = xgb_train(PARAMS, lambda: xgb.QuantileDMatrix(X[tr], y[tr]), rounds)
+        bst.save_model(stage1_paths()[f])
+        print(f"[train] stage-1 fold {f} done ({rounds} rounds)", flush=True)
+    imp = pd.Series(bst.get_score(importance_type="gain")).sort_values(ascending=False)
+    print("[train] stage-1 top features:\n", imp.head(20).round(1).to_string(), flush=True)
+    return rounds
 
 
-def validate(model_path, val_mask):
-    pipeline.stage_score("train", model_path)
-    best = pipeline.best_per_query("train")
-    true = np.concatenate([np.load(p.replace(".parquet", "_true.npy")) for p, *_ in best])
-    n1 = len(val_mask)
-    res = {}
-    for t in np.round(np.arange(0.2, 0.96, 0.05), 2):
-        pred = np.concatenate([a for _, a in pipeline.assign(best, t)])
-        res[float(t)] = macro_f05(pred, true, n1, val_mask)
-    t_best = max(res, key=res.get)
-    print("[validate] F0.5 by threshold:", {k: round(v, 4) for k, v in res.items()})
-    # Upper bound: perfect decisions on our candidate set
-    cand_hit = np.zeros_like(true, dtype=bool)
-    off = 0
-    for p, *_ in best:
-        z = np.load(p.replace(".parquet", "_cand.npz"))
-        tr = np.load(p.replace(".parquet", "_true.npy"))
-        h = z["s1"] == tr[z["q"]]
-        cand_hit[off + z["q"][h]] = True
-        off += len(tr)
-    oracle = np.where(cand_hit, true, -1)
-    print(f"[validate] best threshold {t_best}: F0.5 = {res[t_best]:.4f}  "
-          f"(blocking ceiling {macro_f05(oracle, true, n1, val_mask):.4f})", flush=True)
-    return t_best, res[t_best]
+def export_pickle(threshold, f05):
+    obj = {"stage1": [], "stage2": [], "threshold": threshold, "oof_f05": f05}
+    for f in range(N_FOLDS):
+        for k, path in (("stage1", stage1_paths()[f]), ("stage2", os.path.join(MODELS, f"stage2_f{f}.json"))):
+            b = xgb.Booster()
+            b.load_model(path)
+            obj[k].append(b)
+    obj["stage1_features"] = obj["stage1"][0].feature_names
+    obj["stage2_features"] = obj["stage2"][0].feature_names
+    with open(os.path.join(MODELS, "xgb_model.pkl"), "wb") as fh:
+        pickle.dump(obj, fh)
 
 
 def main():
     t0 = time.time()
-    if "--skip-block" not in sys.argv:
+    if "--skip-block" not in sys.argv and "--skip-stage1" not in sys.argv:
         pipeline.stage_block("train")
     os.makedirs(MODELS, exist_ok=True)
     n1 = len(np.load(os.path.join(WORK, "train", "s1_nmatch.npy")))
-    val_mask = np.random.default_rng(123).random(n1) < VAL_FRAC
+    s1_fold = np.random.default_rng(123).integers(0, N_FOLDS, n1).astype(np.int8)
+    np.save(os.path.join(WORK, "train", "s1_fold.npy"), s1_fold)
 
-    df = dump(val_mask)
-    bst, rounds = fit(df)
-    del df
-    val_path = os.path.join(MODELS, "xgb_val.json")
-    bst.save_model(val_path)
-    imp = pd.Series(bst.get_score(importance_type="gain")).sort_values(ascending=False)
-    print("[train] top features by gain:\n", imp.head(15).round(1).to_string(), flush=True)
+    if "--skip-stage1" not in sys.argv:
+        df = dump(s1_fold)
+        rounds = train_stage1(df)
+        del df
+        pipeline.stage_score("train", stage1_paths(), s1_fold)
+    else:
+        rounds = json.load(open(os.path.join(MODELS, "config.json"))).get("stage1_rounds")
 
-    threshold, f = validate(val_path, val_mask)
+    if stage2.USE_CE and "--skip-ce" not in sys.argv:           # cross-encoder: 2 models + OOF scores
+        if "--retrain-ce" in sys.argv or not os.path.isdir(cross_encoder.model_dir(len(cross_encoder.CE_FOLDS) - 1)):
+            cross_encoder.train_ce(s1_fold)                     # (or trained beforehand on the same folds)
+        cross_encoder.score_split("train", s1_fold)
 
-    print("[train] refitting on all folds ...", flush=True)
-    df = dump(np.zeros(n1, dtype=bool))
-    bst, _ = fit(df, rounds)
-    bst.save_model(os.path.join(MODELS, "xgb_final.json"))
+    threshold, f05 = stage2.train_stage2(s1_fold)
     with open(os.path.join(MODELS, "config.json"), "w") as fh:
-        json.dump({"threshold": threshold, "val_f05": f, "rounds": rounds}, fh, indent=2)
-    with open(os.path.join(MODELS, "xgb_model.pkl"), "wb") as fh:      # pickle copy of the final model
-        pickle.dump({"model": bst, "features": bst.feature_names, "threshold": threshold,
-                     "val_f05": f, "rounds": rounds}, fh)
-    print(f"[train] done in {(time.time() - t0) / 60:.1f} min", flush=True)
+        json.dump({"threshold": threshold, "oof_f05": f05, "stage1_rounds": rounds,
+                   "n_folds": N_FOLDS}, fh, indent=2)
+    export_pickle(threshold, f05)
+    print(f"[train] OOF F0.5 {f05:.4f} at threshold {threshold}; done in "
+          f"{(time.time() - t0) / 60:.1f} min", flush=True)
 
 
 if __name__ == "__main__":

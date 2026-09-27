@@ -1,5 +1,6 @@
 {
-  "threshold": 0.65,
-  "val_f05": 0.9573323446306761,
-  "rounds": 736
+  "threshold": "expected_f_mc",
+  "oof_f05": 0.9898762594976187,
+  "stage1_rounds": 719,
+  "n_folds": 5
 }

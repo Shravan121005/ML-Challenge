@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 from joblib import Parallel, delayed
+from joblib.externals.loky import get_reusable_executor
 
 import blocking
 import features
@@ -46,6 +47,7 @@ def stage_block(split, use_gpu=False):
         z = np.load(p.replace(".parquet", "_cand.npz"))
         rank0 += np.bincount(z["s1"][z["rank"] == 0], minlength=n1).astype(np.int32)
         ncand += np.bincount(z["s1"], minlength=n1).astype(np.int32)
+    get_reusable_executor().shutdown(wait=True)
     np.save(os.path.join(ix_dir, "s1_rank0_count.npy"), rank0)
     np.save(os.path.join(ix_dir, "s1_cand_count.npy"), ncand)
     print(f"[block] {split}: {n:,} candidate pairs, {len(parts)} parts ({time.time() - t0:.0f}s)",
@@ -74,20 +76,25 @@ def iter_part_features(split, part, q_src, keep_queries=None):
         yield c, features.part_features(split, qdf, indptr, colp, q_tot, c, q_src)
 
 
-def dump_part(split, part, q_src, frac, val_mask, seed):
-    """Training rows for one part: features + label, only train-fold S1."""
+def dump_part(split, part, q_src, frac, s1_fold, seed):
+    """Training rows for one part: features, label, fold of the candidate S1
+    ("fold") and fold of the query's true S1 ("qfold", -1 if unmatched)."""
     true = np.load(part.replace(".parquet", "_true.npy"))
-    rng = np.random.default_rng(seed)
-    keep = rng.random(len(true)) < frac
-    keep &= (true < 0) | ~val_mask[np.maximum(true, 0)]          # true S1 not in val fold
+    keep = np.random.default_rng(seed).random(len(true)) < frac
     out = []
     for c, F in iter_part_features(split, part, q_src, keep):
-        m = ~val_mask[c["s1"]]                                   # candidate S1 not in val fold
-        F = F[m].reset_index(drop=True)
-        F["label"] = (c["s1"][m] == true[c["q"][m]]).astype(np.int8)
+        t = true[c["q"]]
+        F["label"] = (c["s1"] == t).astype(np.int8)
+        F["fold"] = s1_fold[c["s1"]].astype(np.int8)
+        F["qfold"] = np.where(t >= 0, s1_fold[np.maximum(t, 0)], -1).astype(np.int8)
         out.append(F)
     return pd.concat(out, ignore_index=True) if out else None
 
+
+# Stage-1 feature columns kept per pair for the stage-2 model
+S2_COLS = ["blk_score", "blk_rank", "blk_ratio_top1", "name_tset", "name_jw", "addr_tset", "num1_eq",
+           "num1_lev", "num1_logdiff", "ov_all_dice", "q_has_num", "s_has_num", "name_len_q",
+           "addr_len_q", "country_eq", "ov_g_q", "ov_h_q"]
 
 _MODEL = {}
 
@@ -96,55 +103,44 @@ def _booster(path):
     if path not in _MODEL:
         b = xgb.Booster()
         b.load_model(path)
-        b.set_param({"nthread": 1})
+        b.set_param({"nthread": 1, "device": "cpu"})      # 8 workers must not share the GPU
         _MODEL[path] = b
     return _MODEL[path]
 
 
-def score_part(split, part, q_src, model_path):
-    bst = _booster(model_path)
-    names = bst.feature_names
-    probs = []
+def score_part(split, part, q_src, model_paths, s1_fold=None):
+    """Stage-1 probability for every candidate pair of a part.
+
+    With s1_fold (train): out-of-fold - each pair is scored by the model whose
+    training excluded its S1 fold. Without (test): mean of all fold models.
+    Also stores the S2_COLS features (float16) for stage 2."""
+    models = [_booster(p) for p in model_paths]
+    names = models[0].feature_names
+    probs, keep = [], []
     for c, F in iter_part_features(split, part, q_src):
-        probs.append(bst.inplace_predict(F[names].to_numpy(np.float32)))
-    p = np.concatenate(probs).astype(np.float32) if probs else np.zeros(0, np.float32)
+        X = F[names].to_numpy(np.float32)
+        if s1_fold is not None:
+            f = s1_fold[c["s1"]]
+            p = np.zeros(len(X), np.float32)
+            for k, m in enumerate(models):
+                sel = f == k
+                if sel.any():
+                    p[sel] = m.inplace_predict(X[sel])
+        else:
+            p = np.mean([m.inplace_predict(X) for m in models], axis=0)
+        probs.append(p.astype(np.float32))
+        keep.append(F[S2_COLS].to_numpy(np.float16))
+    p = np.concatenate(probs) if probs else np.zeros(0, np.float32)
     np.save(part.replace(".parquet", "_prob.npy"), p)
+    np.save(part.replace(".parquet", "_s2cols.npy"),
+            np.concatenate(keep) if keep else np.zeros((0, len(S2_COLS)), np.float16))
     return len(p)
 
 
-def stage_score(split, model_path):
+def stage_score(split, model_paths, s1_fold=None):
     t0 = time.time()
-    n = sum(Parallel(n_jobs=N_JOBS)(delayed(score_part)(split, p, s, model_path)
+    features.ensure_name_dups(split)
+    n = sum(Parallel(n_jobs=N_JOBS)(delayed(score_part)(split, p, s, model_paths, s1_fold)
                                     for p, s in query_parts(split)))
+    get_reusable_executor().shutdown(wait=True)       # free worker memory before stage 2
     print(f"[score] {split}: {n:,} pairs scored ({time.time() - t0:.0f}s)", flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Assignment: every Source-2/3 record goes to at most ONE Source-1 entity
-# ---------------------------------------------------------------------------
-def best_per_query(split):
-    """Returns per-part lists of (best_s1, best_prob, second_prob) for each query."""
-    res = []
-    for p, _ in query_parts(split):
-        z = np.load(p.replace(".parquet", "_cand.npz"))
-        prob = np.load(p.replace(".parquet", "_prob.npy"))
-        nq = len(np.load(p.replace(".parquet", "_tok.npz"))["indptr"]) - 1
-        order = np.lexsort((-prob, z["q"]))
-        q, s1, pr = z["q"][order], z["s1"][order], prob[order]
-        first = np.ones(len(q), bool)
-        first[1:] = q[1:] != q[:-1]
-        second = np.zeros(len(q), bool)
-        second[1:] = first[:-1] & ~first[1:]
-        best_s1 = np.full(nq, -1, np.int32)
-        best_p = np.zeros(nq, np.float32)
-        sec_p = np.zeros(nq, np.float32)
-        best_s1[q[first]] = s1[first]
-        best_p[q[first]] = pr[first]
-        sec_p[q[second]] = pr[second]
-        res.append((p, best_s1, best_p, sec_p))
-    return res
-
-
-def assign(best, threshold):
-    """-> (query part, per-query assigned S1 index or -1)"""
-    return [(p, np.where(bp >= threshold, bs, -1)) for p, bs, bp, _ in best]

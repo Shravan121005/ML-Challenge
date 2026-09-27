@@ -5,5 +5,12 @@ pyarrow==24.0.0
 joblib==1.6.0
 xgboost==3.4.1
 rapidfuzz==3.14.6
+# cross-encoder (src/cross_encoder.py); install torch from the CUDA index:
+#   pip install torch==2.14.0+cu126 --index-url https://download.pytorch.org/whl/cu126
+torch==2.14.0
+transformers==5.17.0
+tokenizers==0.23.2
+safetensors==0.8.0
+huggingface_hub==1.33.0
 # optional, only for: python src/predict.py --gpu-block
 # cupy-cuda13x[ctk]==14.2.0

@@ -1,4 +1,4 @@
-﻿"""String normalization and blocking-token generation.
+"""String normalization and blocking-token generation.
 
 Everything here is country-agnostic: the lookup tables below are generic
 abbreviation / legal-form lists, and the country label is only ever used as an
@@ -10,6 +10,8 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
+from translit import INDIC_RE, transliterate
+
 # ---------------------------------------------------------------------------
 # Lookup tables
 # ---------------------------------------------------------------------------
@@ -19,6 +21,7 @@ LEGAL_WORDS = {
     "inc", "incorporated", "llc", "l", "ltd", "limited", "pvt", "private", "corp",
     "corporation", "co", "company", "pllc", "pc", "llp", "lp", "plc", "esq",
     "sa", "sarl", "sas", "sasu", "eurl", "sci", "snc", "gmbh", "ag", "bv",
+    "ei", "cie", "ets", "etablissements",
     "the", "and", "of", "et", "de", "la", "le", "les", "des", "du",
     "mr", "mrs", "ms", "dr", "m", "s", "mme", "id",
 }
@@ -38,11 +41,16 @@ ADDR_ABBR = {
     "ninth": "9th", "tenth": "10th",
     "floor": "fl", "building": "bldg", "near": "nr", "opposite": "opp",
     "sector": "sec", "nagar": "ngr", "number": "no", "rue": "r",
-    "boulevard": "blvd", "chemin": "ch", "allee": "all", "impasse": "imp",
+    "boulevard": "blvd", "bd": "blvd", "bld": "blvd", "chemin": "ch", "allee": "all",
+    "impasse": "imp", "route": "rte", "sainte": "st", "faubourg": "fbg", "residence": "res",
+    "avenida": "ave", "centre": "center",
 }
 # Unit markers & null placeholders dropped from addresses.
 ADDR_DROP = {"unit", "apt", "apartment", "suite", "ste", "no", "null", "na",
-             "n/a", "pmb", "hno", "h", "dor", "door", "flat", "plot"}
+             "n/a", "pmb", "hno", "h", "dor", "door", "flat", "plot",
+             "bis", "ter", "du", "des", "les", "l", "d"}   # number suffixes / function words
+_NUM_SUFFIX_RE = re.compile(r"\b(\d+)(bis|ter)\b")
+_INITIALS_RE = re.compile(r"\b(?:[a-z]\.){2,}")                 # "p.l.l.c." / "e.i." -> "pllc" / "ei"
 
 US_STATES = {
     "alabama": "al", "alaska": "ak", "arizona": "az", "arkansas": "ar",
@@ -98,6 +106,7 @@ def normalize_names(series: pd.Series) -> pd.Series:
     s = _fold(series)
     s = s.str.replace("&", " and ", regex=False)
     s = s.str.replace(_ID_RE.pattern, " ", regex=True)          # "(ID: 95627)", phone numbers
+    s = s.str.replace(_INITIALS_RE.pattern, lambda m: m.group(0).replace(".", "") + " ", regex=True)
     s = s.str.replace(r"[^\w\s]", " ", regex=True)
     s = s.str.replace(r"_", " ", regex=False)
     s = s.str.replace(r"\s+", " ", regex=True).str.strip()
@@ -116,6 +125,15 @@ def normalize_addresses(series: pd.Series) -> pd.Series:
 # ---------------------------------------------------------------------------
 # Per-record token logic (run inside worker processes)
 # ---------------------------------------------------------------------------
+_LEGAL_SIG = {w for w in LEGAL_WORDS if len(w) > 2 and w not in ("the", "and", "des", "les", "mrs")}
+_LEGAL_CANON = {"pvt": "private", "ltd": "limited", "inc": "incorporated", "corp": "corporation"}
+
+
+def legal_signature(norm_name: str) -> str:
+    """Sorted, canonicalised legal-form words of a name ('x pvt ltd' -> 'limited private')."""
+    return " ".join(sorted({_LEGAL_CANON.get(w, w) for w in norm_name.split() if w in _LEGAL_SIG}))
+
+
 def fix_leet(name: str) -> str:
     """Map digits inside mixed alnum words to the letters they imitate."""
     return _MIXED_RE.sub(
@@ -123,10 +141,15 @@ def fix_leet(name: str) -> str:
         name)
 
 
+NAME_VARIANTS = {"shri": "sri", "shree": "sri", "sree": "sri", "shre": "sri",
+                 "centre": "center", "theatre": "theater", "organisation": "organization"}
+
+
 def name_core(name: str) -> str:
-    """Normalised name without legal forms / alias markers / stop words."""
+    """Normalised name without legal forms / alias markers / stop words;
+    common spelling variants unified (shri/sree/shree -> sri, centre -> center)."""
     name = ALIAS_RE.sub(" ", fix_leet(name))
-    return " ".join(t for t in name.split() if t not in LEGAL_WORDS)
+    return " ".join(NAME_VARIANTS.get(t, t) for t in name.split() if t not in LEGAL_WORDS)
 
 
 def domain_stem(raw_lower_name: str):
@@ -138,6 +161,7 @@ def addr_canon(addr: str) -> str:
     """Canonical address: states abbreviated, street words shortened,
     unit markers dropped, leading zeros stripped from numbers."""
     addr = _STATE_RE.sub(lambda m: US_STATES[m.group(0)], addr)
+    addr = _NUM_SUFFIX_RE.sub(r"\1", addr)                     # "78bis" -> "78"
     out = []
     for t in addr.split():
         t = ADDR_ABBR.get(t, t)
@@ -162,6 +186,20 @@ def house_numbers(addr_c: str):
     return nums
 
 
+_PHON = (("x", "ks"), ("ph", "f"), ("sh", "s"), ("ch", "c"), ("th", "t"), ("dh", "d"), ("bh", "b"),
+         ("kh", "k"), ("gh", "g"), ("ck", "k"), ("q", "k"), ("w", "v"), ("z", "s"))
+_VOWEL_RE = re.compile(r"[aeiouyh]")
+_DOUBLE_RE = re.compile(r"(.)\1+")
+
+
+def phonetic_skeleton(w: str) -> str:
+    """First letter + remaining consonants after folding common romanisation
+    variants (x->ks, sh->s, w->v, ...), doubled letters collapsed."""
+    for a, b in _PHON:
+        w = w.replace(a, b)
+    return _DOUBLE_RE.sub(r"\1", w[:1] + _VOWEL_RE.sub("", w[1:]))
+
+
 def blocking_tokens(core: str, addr_c: str, dom: str):
     """Tokens used for blocking. Prefixes keep the channels apart in hash space.
 
@@ -174,12 +212,33 @@ def blocking_tokens(core: str, addr_c: str, dom: str):
                     words are common, e.g. "bright|clinic")
     d:<w1>_<w2>     adjacent alphabetic address words ("union_hills"); survives
                     house-number noise such as 8103 vs 9103
+    g:<4gram>       character 4-grams of the space-free core name (typos,
+                    run-together names such as "reebstrategic")
+    h:<4gram>       character 4-grams of long address words ("flonence")
+    k:<num>|<word>  house number x core-name word: rare even for generic names
+                    with truncated addresses ("115|classic")
+    m:<num>|<word>  first house number x alphabetic address word: finds the
+                    record by address when the name was changed ("401|ahmadabad")
+    f:<skeleton>    phonetic consonant skeleton of a name word, so romanisation
+                    variants collide ("lakshmi" / "laxmi" -> "lksm")
     """
     toks = set()
     words = core.split()
     for w in words:
         if len(w) >= 2:
             toks.add("n:" + w)
+        if len(w) >= 4:
+            sk = phonetic_skeleton(w)
+            if len(sk) >= 3:
+                toks.add("f:" + sk)
+    nums = house_numbers(addr_c)[:2]
+    for d in nums:
+        for w in words[:6]:
+            if len(w) >= 2:
+                toks.add("k:" + d + "|" + w)
+    if nums:
+        for w in [w for w in addr_c.split() if len(w) >= 3 and w.isalpha()][:8]:
+            toks.add("m:" + nums[0] + "|" + w)
     if dom:
         toks.add("c:" + dom)
     elif words:
@@ -202,14 +261,32 @@ def blocking_tokens(core: str, addr_c: str, dom: str):
                     toks.add("b:" + d + "_" + nxt)
             elif w.isalpha() and nxt.isalpha() and len(w) >= 2 and len(nxt) >= 2:
                 toks.add("d:" + w + "_" + nxt)
+        if len(w) >= 5 and w.isalpha():
+            for c in range(len(w) - 3):
+                toks.add("h:" + w[c:c + 4])
+    cat = "".join(words)
+    for c in range(len(cat) - 3):
+        toks.add("g:" + cat[c:c + 4])
     return list(toks)
+
+
+def _translit_series(series: pd.Series) -> pd.Series:
+    """Indic-script words -> Latin (dictionary learned from train, see translit.py)."""
+    s = series.fillna("").astype(str)
+    m = s.str.contains(INDIC_RE.pattern, regex=True).to_numpy()
+    if m.any():
+        s = s.copy()
+        s[m] = [transliterate(x) for x in s[m]]
+    return s
 
 
 def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Adds norm_name, core_name, addr_c, dom columns (vectorised where possible)."""
-    raw_lower = _fold(df["business_name"])
-    nn = normalize_names(df["business_name"])
-    na = normalize_addresses(df["business_address"])
+    names = _translit_series(df["business_name"])
+    addrs = _translit_series(df["business_address"])
+    raw_lower = _fold(names)
+    nn = normalize_names(names)
+    na = normalize_addresses(addrs)
     out = pd.DataFrame({
         "entity_id": df["entity_id"].to_numpy(),
         "country": df["country"].fillna("").astype(str).str.strip().str.lower().to_numpy(),

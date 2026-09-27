@@ -17,6 +17,7 @@ from rapidfuzz import fuzz, process
 from rapidfuzz.distance import JaroWinkler, Levenshtein
 
 from config import CHANNELS, N_BUCKETS, WORK
+from text_norm import legal_signature
 
 N_CH = len(CHANNELS)
 _BUCKET_BITS = N_BUCKETS.bit_length() - 1
@@ -37,6 +38,9 @@ def add_numbers(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def build_s1_artifacts(split, s1_parts, load_tokens, idf):
     d = os.path.join(WORK, split, "index")
+    stale = os.path.join(d, "s1_name_dups.npy")          # depends on S1 core names: rebuild
+    if os.path.exists(stale):
+        os.remove(stale)
     s1 = pd.concat([pd.read_parquet(p) for p in s1_parts], ignore_index=True)
     s1 = add_numbers(s1)
     feather.write_feather(pa.Table.from_pandas(s1[STR_COLS + ["num1"]], preserve_index=False),
@@ -61,6 +65,15 @@ def channel_totals(indptr, colp, idf):
                        minlength=n * N_CH).reshape(n, N_CH).astype(np.float32)
 
 
+def ensure_name_dups(split):
+    """#S1 entities sharing each core name. Call in the main process before workers start."""
+    d = os.path.join(WORK, split, "index")
+    path = os.path.join(d, "s1_name_dups.npy")
+    if not os.path.exists(path):
+        core = feather.read_table(os.path.join(d, "s1.arrow"), columns=["core_name"]).column(0).to_pandas()
+        np.save(path, core.map(core.value_counts()).to_numpy(np.float32))
+
+
 _S1 = {}
 
 
@@ -69,7 +82,7 @@ def s1_side(split):
         d = os.path.join(WORK, split, "index")
         ld = lambda n: np.load(os.path.join(d, n + ".npy"), mmap_mode="r")
         tbl = feather.read_table(os.path.join(d, "s1.arrow"), memory_map=True)
-        _S1[split] = dict(tbl=tbl, indptr=ld("s1_tok_indptr"), colp=ld("s1_tok_colp"),
+        _S1[split] = dict(name_dups=ld("s1_name_dups"), tbl=tbl, indptr=ld("s1_tok_indptr"), colp=ld("s1_tok_colp"),
                           chan_tot=ld("s1_chan_tot"), idf=ld("idf"),
                           rank0=ld("s1_rank0_count"), ncand=ld("s1_cand_count"))
     return _S1[split]
@@ -87,17 +100,56 @@ def _gather(indptr, data, rows):
     return pair, np.asarray(data[np.repeat(starts, lens) + offs])
 
 
+UNMATCHED_CH = ("n", "a")          # channels for "rarest unmatched word" features
+
+
+def _max_unmatched(keys, shared_keys, n_pairs, idf):
+    """Max IDF of tokens in `keys` not in `shared_keys`, per (pair, channel in UNMATCHED_CH)."""
+    un = keys[~np.isin(keys, shared_keys, assume_unique=False)]
+    pair, colp = un >> 31, un & 0x7FFFFFFF
+    ch = colp >> _BUCKET_BITS
+    out = np.zeros((n_pairs, len(UNMATCHED_CH)), np.float32)
+    for j, c in enumerate(UNMATCHED_CH):
+        m = ch == CHANNELS.index(c)
+        np.maximum.at(out[:, j], pair[m], np.asarray(idf[colp[m] & (N_BUCKETS - 1)], np.float32))
+    return out
+
+
 def token_overlap(q_indptr, q_colp, qi, s_indptr, s_colp, si, idf):
-    """IDF weight of tokens shared by each pair, per channel -> (P, N_CH)."""
+    """Per pair: IDF weight of shared tokens per channel (P, N_CH), and the max
+    IDF of an unmatched query / S1 token for channels in UNMATCHED_CH."""
     pq, cq = _gather(q_indptr, q_colp, qi)
     ps, cs = _gather(s_indptr, s_colp, si)
-    keys = np.concatenate([pq << 31 | cq, ps << 31 | cs.astype(np.int64)])
-    keys.sort()
-    dup = keys[1:][keys[1:] == keys[:-1]]
+    kq = np.unique(pq << 31 | cq)
+    ks = np.unique(ps << 31 | cs.astype(np.int64))
+    dup = np.intersect1d(kq, ks, assume_unique=True)
     pair, colp = dup >> 31, (dup & 0x7FFFFFFF)
     w = idf[colp & (N_BUCKETS - 1)]
-    return np.bincount(pair * N_CH + (colp >> _BUCKET_BITS), weights=w,
-                       minlength=len(qi) * N_CH).reshape(len(qi), N_CH)
+    shared = np.bincount(pair * N_CH + (colp >> _BUCKET_BITS), weights=w,
+                         minlength=len(qi) * N_CH).reshape(len(qi), N_CH)
+    return shared, _max_unmatched(kq, dup, len(qi), idf), _max_unmatched(ks, dup, len(qi), idf)
+
+
+def number_features(qn, sn):
+    """Detailed first-house-number comparison (strings of digits, '' = none)."""
+    qn, sn = np.asarray(qn, dtype=object), np.asarray(sn, dtype=object)
+    both = (qn != "") & (sn != "")
+    qi = pd.to_numeric(pd.Series(qn).str.slice(0, 9), errors="coerce").to_numpy(np.float64)
+    si = pd.to_numeric(pd.Series(sn).str.slice(0, 9), errors="coerce").to_numpy(np.float64)
+    diff = np.abs(qi - si)
+    lev = process.cpdist(qn.tolist(), sn.tolist(), scorer=Levenshtein.distance, workers=1).astype(np.float32)
+    contain = np.array([bool(a) and bool(b) and (a in b or b in a) for a, b in zip(qn, sn)], np.float32)
+    first = np.array([bool(a) and bool(b) and a[0] == b[0] for a, b in zip(qn, sn)], np.float32)
+    last = np.array([bool(a) and bool(b) and a[-1] == b[-1] for a, b in zip(qn, sn)], np.float32)
+    lq = np.array([len(x) for x in qn], np.float32)
+    ls = np.array([len(x) for x in sn], np.float32)
+    na = lambda v: np.where(both, v, -1).astype(np.float32)
+    return {
+        "num1_logdiff": na(np.log1p(np.nan_to_num(diff, nan=1e9))),
+        "num1_reldiff": na(np.nan_to_num(diff / np.maximum(np.maximum(qi, si), 1), nan=1.0)),
+        "num1_lev": na(lev), "num1_contain": na(contain), "num1_first_eq": na(first),
+        "num1_last_eq": na(last), "num1_len_diff": na(lq - ls), "s_has_num": (sn != "").astype(np.float32),
+    }
 
 
 def _cp(a, b, scorer):
@@ -155,6 +207,12 @@ def part_features(split, qdf, q_indptr, q_colp, q_tot, cand, q_src):
                       ("lev", Levenshtein.normalized_similarity)):
         F["name_" + nm] = _cp(qc, sc, sc_fn)
     F["fname_tset"] = _cp(q["norm_name"].tolist(), s["norm_name"].tolist(), fuzz.token_set_ratio)
+    q_sig = np.array([legal_signature(x) for x in q["norm_name"]], dtype=object)
+    s_sig = np.array([legal_signature(x) for x in s["norm_name"]], dtype=object)
+    F["legal_eq"] = np.where((q_sig != "") & (s_sig != ""), q_sig == s_sig, -1)
+    F["legal_q_has"], F["legal_s_has"] = (q_sig != ""), (s_sig != "")
+    F["fname_exact"] = q["norm_name"] == s["norm_name"]
+    F["s_name_dups"] = np.log1p(np.asarray(S["name_dups"])[si])
     s_concat = [x.replace(" ", "") for x in sc]
     q_dom = [d if d else "" for d in q["dom"]]
     F["dom_partial"] = np.where(np.array([bool(d) for d in q_dom]),
@@ -176,18 +234,27 @@ def part_features(split, qdf, q_indptr, q_colp, q_tot, cand, q_src):
     F["num1_eq"] = ((q["num1"] == s["num1"]) & (q["num1"] != "")).astype(np.float32)
     F["num1_suffix"] = _num_suffix(q["num1"], s["num1"])
     F["q_has_num"] = (q["num1"] != "").astype(np.float32)
+    F.update(number_features(q["num1"], s["num1"]))
 
     # --- IDF-weighted token overlap per channel ------------------------------
     s_tot = S["chan_tot"]
     shared = np.empty((len(qi), N_CH), np.float32)
+    unq = np.empty((len(qi), len(UNMATCHED_CH)), np.float32)
+    uns = np.empty((len(qi), len(UNMATCHED_CH)), np.float32)
     for b in range(0, len(qi), PAIR_BATCH):
         sl = slice(b, b + PAIR_BATCH)
-        shared[sl] = token_overlap(q_indptr, q_colp, qi[sl], S["indptr"], S["colp"], si[sl], idf)
+        shared[sl], unq[sl], uns[sl] = token_overlap(q_indptr, q_colp, qi[sl], S["indptr"], S["colp"],
+                                                     si[sl], idf)
+    for j, ch in enumerate(UNMATCHED_CH):
+        F[f"unm_max_{ch}_q"], F[f"unm_max_{ch}_s"] = unq[:, j], uns[:, j]
     qt, st = q_tot[qi], np.asarray(s_tot[si])
     for j, ch in enumerate(CHANNELS):
         F[f"ov_{ch}"] = shared[:, j]
         F[f"ov_{ch}_q"] = np.where(qt[:, j] > 0, shared[:, j] / np.maximum(qt[:, j], 1e-6), -1)
         F[f"ov_{ch}_s"] = np.where(st[:, j] > 0, shared[:, j] / np.maximum(st[:, j], 1e-6), -1)
+        if ch in ("n", "a", "b"):
+            F[f"unm_{ch}_q"] = qt[:, j] - shared[:, j]              # unmatched IDF mass
+            F[f"unm_{ch}_s"] = st[:, j] - shared[:, j]
     tq, ts, tsh = qt.sum(1), st.sum(1), shared.sum(1)
     F["ov_all_q"] = tsh / np.maximum(tq, 1e-6)
     F["ov_all_s"] = tsh / np.maximum(ts, 1e-6)

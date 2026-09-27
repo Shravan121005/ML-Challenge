@@ -1,0 +1,137 @@
+Business Entity Resolution: implementation plan from zero
+This plan comes from a pipeline that reached 0.957 on the public leaderboard (0.970 out-of-fold validation). Every recommendation below was measured, not guessed. It's in build order; each step says why it matters.
+
+0. Five facts about this data that decide everything
+Each S2/S3 record matches at most one S1 entity. No record in the train ground truth maps to two. So flip the problem: for every S2/S3 record, find its single best S1, and link it only if that score passes a bar. This one rule removes a whole class of false positives, which F0.5 punishes twice as hard as misses.
+The data contains deliberate distractors: single fake records copied from a real business with a tiny change, like "Nexor Trust Southside, 172 Hutcheson Hill Rd" next to the real "Nexor Trust, 171…". Genuine noisy copies instead show digit typos (1261 → 8261, 087 ← 1087) and agree with each other. Features must separate "neighbouring number" from "typo'd number".
+Business names repeat heavily. "Tech Consulting" appears 42 times in train S1 and "First Solutions" 54 times. A name alone often identifies nothing, and joint name+address evidence is what counts.
+About 11% of records are missing a whole field (no name or no address), and they cause about two-thirds of the unavoidable errors. For those, the legal suffix (LLC vs Inc vs Pvt Ltd) is often the only remaining discriminator, so don't throw it away during normalization.
+~74% of S2/S3 records have a match. An S1 entity averages 3.5 matches, and 5.6% of S1 entities are singletons.
+1. Setup and memory discipline (12 GB RAM machine)
+Read TSVs with dtype=str, keep_default_na=False, engine="pyarrow". Pandas ≥ 2 with pyarrow-backed strings uses far less memory than Python object strings.
+Process in chunks of 250k rows and save intermediates to disk (Parquet for strings, .npy/.npz for arrays). Never hold all 12.5M records as Python strings.
+Parallelize over chunks with joblib.Parallel(n_jobs=8). Shut the worker pool down after each parallel stage (get_reusable_executor().shutdown()): idle workers keep their memory, and that stalled our run for 5 hours.
+Share big read-only arrays between workers by saving .npy files and opening them with np.load(..., mmap_mode="r"), so the OS keeps one copy.
+2. Normalization (one function, applied everywhere)
+Names:
+
+Unicode-fold (NFKD plus stripping accents), lowercase, & → "and".
+Remove "(ID: 12345)" tags and 7+ digit phone numbers.
+Collapse initials ("P.L.L.C." → "pllc", "E.I." → "ei") before stripping punctuation.
+Fix leetspeak digits inside words ("B0yd" → "boyd", "5ummit" → "summit", "6eneral" → "general"), but leave ordinals like "2nd" alone.
+Keep two versions: the full normalized name, and a core name without legal words (inc, llc, ltd, pvt, limited, private, corp, co, sarl, sas, eurl, ei, cie…), without alias markers (dba, née, aka) and without filler words (the, of, mr, dr).
+Separately store a legal signature: the sorted, canonicalized legal words (pvt → private, ltd → limited, inc → incorporated).
+Domain names like "indriyaclub.com" should produce a stem, "indriyaclub", to match the concatenated core name.
+Addresses:
+
+Fold accents; drop <NULL>, "n/a", "null".
+Abbreviate state names (US and Indian: "texas" → "tx", "west bengal" → "wb").
+Canonicalize street words (street / st / saint → st, avenue / av → ave, road / rd / "rod" → rd, drive, lane, court, boulevard / bd → blvd, rue → r, north → n…).
+Drop unit markers (unit, apt, suite, #, no, flat, plot) and French function words (du, des, les, l, d).
+Strip leading zeros from numbers ("0405" → "405"), and turn "78bis" into "78".
+Everything must be country-agnostic: France appears only in test.
+3. Blocking: the highest-leverage stage (recall is the ceiling)
+Direction: index S1 (smallest, 2.2M) and query it with every S2/S3 record.
+
+Tokens per record, each prefixed by channel and hashed (with pd.util.hash_array) into 2²⁵ buckets, so there's no vocabulary to hold:
+
+Channel	Token	Why
+name word	each core-name word	order-free: "The Amazon" ≈ "Amazon"
+concat	core name with spaces removed (or domain stem)	"indriyaclub.com"
+sorted	sorted core words joined	exact name, any order
+name pair	every unordered pair of core words	rare even when both words are common ("bright|clinic")
+address word	each canonical address word	
+number_street	house number + next word ("3698_angstead")	strongest address key
+address bigram	adjacent alphabetic words ("union_hills")	survives house-number noise
+name 4-gram	char 4-grams of concatenated core name	typos, run-together names
+address 4-gram	char 4-grams of address words ≥5 letters	"flonence" ↔ "florence"
+Scoring:
+
+Weight each token by IDF over all three sources, times a channel weight. Ours: name 1.0, concat 1.0, address 0.8, number_street 1.2, sorted 1.0, pair 0.4, bigram 0.5, n-grams 0.2–0.25.
+Build a sparse CSR matrix for S1 and transpose it once. Score a batch of 2,000 queries as Q @ Iᵀ (scipy).
+Divide by the S1 row norm^0.5.
+Multiply by 0.5 when the country labels differ. That's a penalty, not a filter, because country is an open set.
+Keep the top 10 S1 per query. Rank the sparse result per row with np.lexsort (vectorized, no Python loop).
+Frequency caps:
+
+Drop tokens that appear in more than 2,000 S1 rows (more than 300 for the 4-gram channels). Without caps it's 3× slower, with no recall benefit.
+Tried and rejected: name×address conjunction tokens added no recall, only cost.
+Expected numbers:
+
+recall@1 ≈ 91.5%, recall@10 ≈ 96.3%, recall@50 ≈ 97.8%
+8 cores: about 70 min for train and about 65 min for test
+≈ 100M candidate pairs (about 57 per S1)
+Must-haves:
+
+Write candidate_pairs.tsv = exactly the pairs you score. The validator warns if any match isn't a candidate.
+Build a recall@K harness on 2 query parts first and tune on it (about 4 minutes per experiment).
+4. Stage-1 pair features (all vectorized, about 85 features)
+String similarities: use rapidfuzz.process.cpdist(a_list, b_list, scorer=…, workers=1) inside each worker, which is element-wise C++ and fast.
+
+Core name: ratio, token_sort, token_set, partial, Jaro-Winkler, normalized Levenshtein.
+Full-name token_set, and exact full-name equality.
+Domain stem vs concatenated S1 name, partial ratio.
+Address: ratio, token_sort, token_set, partial.
+House numbers (key for distractors), on the first number of each address:
+
+equality
+log absolute difference, relative difference
+digit edit distance
+containment (126 ⊂ 1261)
+first-digit and last-digit equality, length difference
+token_set on all numbers
+IDF-weighted token overlap per channel:
+
+For each channel: shared IDF mass, shared/query total, shared/S1 total.
+Unmatched IDF mass per side.
+Max IDF of a word present on only one side, which catches "southside" and "nexdelta".
+Compute this vectorized: build int64 keys (pair_id << 31) | token, then np.intersect1d the query and S1 key arrays and np.bincount per pair. No Python loops.
+Legal and duplicate features:
+
+legal-signature equality (−1 if either side lacks one), has-legal flags
+log of how many S1 entities share this core name
+Blocking context:
+
+blocking score, rank, score/top-1, margin to the next candidate, candidate count
+how many queries rank this S1 first (S1 "popularity")
+query source (S2 vs S3)
+country equality
+5. Training and validation: cross-fit by S1 entity, never by row
+Assign every S1 entity to one of 5 folds.
+Stage-1 training data: sample ~30% of queries from about 10 query parts, with all their candidates. That gives ~7M rows, 7% positive.
+Stage-1: 5 XGBoost models (hist, device="cuda" if a GPU exists, depth 8, eta 0.1, ~600 rounds via early stopping). Model f never sees pairs whose candidate S1, or whose query's true S1, is in fold f.
+Score every train pair out-of-fold with the model that excluded its S1's fold. For test, average all 5 models.
+Scoring workers must predict on CPU (booster.set_param({"device": "cpu"})), or 8 processes will fight over one GPU.
+Implement the exact metric: per-S1 F0.5, singletons score 1.0 if predicted empty and 0 otherwise, macro average. Report it out-of-fold over all S1 entities. It predicts the leaderboard well: 0.970 validation → 0.957 leaderboard, with France explaining most of the gap.
+6. Stage-2 collective model (+0.5 points for us)
+Take only the "live" pairs with stage-1 p ≥ 0.003 (~10M rows). Add context computed with group-by operations (sort + np.bincount):
+
+Query side: rank of this S1 among the query's candidates, best other probability, and the gap to it.
+S1 side: rank of this query among everything claiming the S1, strongest other claimant, how many confident claimants (p ≥ 0.5 and rank 1), split by same or other source, and the sum of probabilities.
+Agreement: how many confident claimants of this S1 share this query's house number, how many share the S1's number, and how many share the query's exact core name. Distractors disagree with the consensus; genuine copies agree.
+Legal-suffix agreement: query vs S1 legal signature, plus how many S1 entities share the core name. This added +0.002 on its own.
+A handful of stage-1 features (name/address token_set, number features).
+Train 5 more XGBoost models with the same S1 folds (depth 7, eta 0.05, 600 rounds).
+
+7. Decision rule
+Each query goes to its highest-probability S1.
+Then per S1, choose the k best claimants that maximize expected F0.5: E[F | k] ≈ 1.25·Σ top-k p / (0.25·A + k), where A is the sum of p over all of the S1's pairs (expected number of true matches).
+Compare that with linking nothing, E[F | none] ≈ Π(1 − p).
+This beat the best single threshold slightly (0.9721 vs 0.9718). A global threshold of about 0.65 is a fine fallback.
+8. Output, validation, packaging
+Write both TSVs with one row per test S1 in file order, empty lists allowed, comma-joined IDs, deduplicated. Stream the writes in blocks so 100M IDs never become Python strings at once.
+Always run python utils/validate_submission.py --matching … --candidate … --test-dir dataset/test --check-ids before uploading.
+Package: output/ + code/business_entity_resolution/{src, README.md, requirements.txt} + the filled-in Documentation_template.md.
+Rules: no external data, APIs, geocoding or third-party copies of the dataset. Models must be MIT/Apache and ≤ 8B parameters (XGBoost is Apache-2.0).
+9. Suggested build order (if time is short, stop after any step and still have a valid submission)
+Step	Time	Expected leaderboard score
+Normalization + blocking + recall harness	~4 h build, ~1.5 h run	none yet
+Basic string features + single XGBoost + 1-to-1 assignment + global threshold	+3 h	≈ 0.945–0.95
+House-number, overlap and unmatched-word features + 5-fold cross-fitting	+3 h	≈ 0.955
+Stage-2 collective model + legal suffix + expected-F decision	+3 h	≈ 0.958–0.96
+Pitfalls we hit, so they can skip them:
+
+Workers inherit none of your in-process settings, so pass flags as function arguments.
+PowerShell corrupts regex backslashes in inline scripts; write code to files.
+set() iteration order is randomized per process; compare token sets, not token lists.
+Check long background jobs every hour. A silent memory stall cost us 5 hours.

@@ -1,11 +1,12 @@
-"""End-to-end inference on the test split -> output/matching_results_v2.tsv and
-output/candidate_pairs_v2.tsv, then runs dataset/utils/validate_submission.py.
+"""End-to-end inference on the test split -> output/matching_results_<tag>.tsv and
+output/candidate_pairs_<tag>.tsv (tag default v8), then runs dataset/utils/validate_submission.py.
 
   prepare (normalise + hash tokens)  ->  blocking (top-K S1 per S2/S3 record)
   -> features + XGBoost score for every candidate pair
   -> assignment: each S2/S3 record goes to its single best S1 if prob >= t
 
-Usage:  python src/predict.py [--skip-prepare] [--skip-block] [--gpu-block] [--threshold T]
+Usage:  python src/predict.py [--skip-prepare] [--skip-block] [--skip-score] [--skip-ce] [--em] [--gpu-block]
+                              [--threshold T] [--tag v7]
 """
 import json
 import os
@@ -17,13 +18,16 @@ import numpy as np
 import pandas as pd
 
 import blocking
+import cross_encoder
 import pipeline
+import stage2
 from config import MODELS, OUTPUT
 from prepare import prepare_split
 
 SPLIT = "test"
-MATCH_FILE = os.path.join(OUTPUT, "matching_results_v2.tsv")
-CAND_FILE = os.path.join(OUTPUT, "candidate_pairs_v2.tsv")
+TAG = sys.argv[sys.argv.index("--tag") + 1] if "--tag" in sys.argv else "v8"
+MATCH_FILE = os.path.join(OUTPUT, f"matching_results_{TAG}.tsv")
+CAND_FILE = os.path.join(OUTPUT, f"candidate_pairs_{TAG}.tsv")
 VALIDATOR = os.path.join(os.path.dirname(OUTPUT), "dataset", "utils", "validate_submission.py")
 
 
@@ -54,13 +58,18 @@ def main():
     t0 = time.time()
     with open(os.path.join(MODELS, "config.json")) as fh:
         cfg = json.load(fh)
-    threshold = float(sys.argv[sys.argv.index("--threshold") + 1]) if "--threshold" in sys.argv \
-        else cfg["threshold"]
+    threshold = sys.argv[sys.argv.index("--threshold") + 1] if "--threshold" in sys.argv \
+        else cfg["threshold"]                         # a number, "expected_f" or "expected_f_mc"
     if "--skip-prepare" not in sys.argv:
         prepare_split(SPLIT)
     if "--skip-block" not in sys.argv:
         pipeline.stage_block(SPLIT, use_gpu="--gpu-block" in sys.argv)
-    pipeline.stage_score(SPLIT, os.path.join(MODELS, "xgb_final.json"))
+    if "--skip-score" not in sys.argv:
+        pipeline.stage_score(SPLIT, [os.path.join(MODELS, f"stage1_f{f}.json")
+                                     for f in range(cfg["n_folds"])])
+
+    if stage2.USE_CE and "--skip-ce" not in sys.argv and os.path.isdir(cross_encoder.model_dir(0)):
+        cross_encoder.score_split(SPLIT)
 
     parts = [p for p, _ in pipeline.query_parts(SPLIT)]
     s1_ids = query_ids(blocking.part_files(SPLIT, "source1"))
@@ -68,9 +77,28 @@ def main():
     offsets = np.cumsum([0] + [len(np.load(p.replace(".parquet", "_tok.npz"))["indptr"]) - 1
                                for p in parts])
 
-    # final matches
-    best = pipeline.best_per_query(SPLIT)
-    assigned = np.concatenate([a for _, a in pipeline.assign(best, threshold)])
+    # final matches: stage-2 probabilities, each S2/S3 record -> at most one S1
+    t, q, s, p2 = stage2.predict_stage2(SPLIT)
+    if "--em" in sys.argv:                          # label-shift correction per query country
+        q_country = pd.concat([pd.read_parquet(p, columns=["country"]) for p, _ in pipeline.query_parts(SPLIT)],
+                              ignore_index=True)["country"].to_numpy(object)
+        pi_ref = stage2.train_live_prior()
+        p2, priors = stage2.em_label_shift(t["gq"], p2, q["n"], pi_ref, q_country)
+        print(f"[predict] EM label shift: train live prior {pi_ref:.4f}; test priors "
+              + "  ".join(f"{k} {v:.4f}" for k, v in priors.items()), flush=True)
+    if threshold == "expected_f_mc":
+        assigned = stage2.mc_expected_f_assignment(q["n"], s["n"], t["gq"], t["s1"], p2)
+    elif threshold == "expected_f":
+        assigned = stage2.expected_f_assignment(q["n"], s["n"], t["gq"], t["s1"], p2)
+    else:
+        assigned = stage2.best_assignment(q["n"], t["gq"], t["s1"], p2, float(threshold))
+    np.savez(os.path.join(pipeline.WORK, SPLIT, "stage2_pred.npz"), gq=t["gq"], s1=t["s1"], p1=t["p1"], p2=p2,
+             n_q=q["n"], n_s1=s["n"], assigned=assigned)
+    country = pd.concat([pd.read_parquet(p, columns=["country"]) for p in blocking.part_files(SPLIT, "source1")],
+                        ignore_index=True)["country"].to_numpy(object)
+    sim = stage2.simulated_f(q["n"], s["n"], t["gq"], t["s1"], p2, assigned, country)
+    print("[predict] model-simulated F0.5 (live pairs only; subtract ~0.005 for blocking misses): "
+          + "  ".join(f"{k} {v:.4f}" for k, v in sim.items()), flush=True)
     m = assigned >= 0
     os.makedirs(OUTPUT, exist_ok=True)
     write_grouped(MATCH_FILE, "source1_entity_id\tmatched_entity_ids",
